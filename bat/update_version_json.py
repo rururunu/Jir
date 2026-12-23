@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import subprocess
 import time
 import http.client
 import urllib.error
@@ -38,12 +41,32 @@ def fetch_json(url: str) -> dict:
             req = urllib.request.Request(url, headers=HEADERS)
             with urllib.request.urlopen(req, timeout=120) as resp:
                 return json.load(resp)
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.IncompleteRead) as exc:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.HTTPException) as exc:
             last_error = exc
+            try:
+                return fetch_json_with_curl(url)
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                pass
             if attempt == MAX_RETRIES:
                 break
             time.sleep(attempt * 2)
     raise RuntimeError(f"failed to fetch {url}: {last_error}") from last_error
+
+
+def fetch_json_with_curl(url: str) -> dict:
+    # Foojay's CDN intermittently truncates large chunked responses on
+    # HTTP/1.1 connections; curl negotiates HTTP/2 and returns the full body.
+    result = subprocess.run(
+        [
+            "curl", "-fsSL", "--max-time", "120",
+            "-H", "accept: application/json",
+            "-A", HEADERS["user-agent"],
+            url,
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
 
 
 def resolve_redirect(url: str) -> str:
@@ -51,12 +74,36 @@ def resolve_redirect(url: str) -> str:
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             return _resolve_redirect_once(url)
-        except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
+        except (urllib.error.URLError, TimeoutError, RuntimeError, http.client.HTTPException) as exc:
             last_error = exc
+            try:
+                return resolve_redirect_with_curl(url)
+            except (OSError, subprocess.SubprocessError, RuntimeError):
+                pass
             if attempt == MAX_RETRIES:
                 break
             time.sleep(attempt * 2)
     raise RuntimeError(f"failed to resolve redirect {url}: {last_error}") from last_error
+
+
+def resolve_redirect_with_curl(url: str) -> str:
+    result = subprocess.run(
+        [
+            "curl", "-sS", "-I", "--max-time", "60",
+            "-o", os.devnull,
+            "-w", "%{http_code} %{redirect_url}",
+            "-H", "accept: */*",
+            "-A", HEADERS["user-agent"],
+            url,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    code, _, location = result.stdout.strip().partition(" ")
+    if code in ("301", "302", "303", "307", "308") and location:
+        return location
+    raise RuntimeError(f"redirect did not return a Location header: {url}")
 
 
 def _resolve_redirect_once(url: str) -> str:
@@ -83,6 +130,10 @@ def _resolve_redirect_once(url: str) -> str:
     raise RuntimeError(f"redirect did not return a Location header: {url}")
 
 
+def version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", version))
+
+
 def pick_package(packages: list[dict]) -> dict | None:
     if not packages:
         return None
@@ -93,11 +144,12 @@ def pick_package(packages: list[dict]) -> dict | None:
             continue
 
         def sort_key(pkg: dict) -> tuple:
-            javafx = 1 if pkg.get("javafx_bundled") else 0
-            latest = 0 if pkg.get("latest_build_available") else 1
-            return (latest, javafx, pkg.get("java_version", ""))
+            javafx = 0 if pkg.get("javafx_bundled") else 1
+            latest = 1 if pkg.get("latest_build_available") else 0
+            version = pkg.get("distribution_version") or pkg.get("java_version", "")
+            return (latest, javafx, version_key(version))
 
-        return sorted(candidates, key=sort_key)[0]
+        return max(candidates, key=sort_key)
 
     return None
 
